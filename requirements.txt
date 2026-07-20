@@ -1,0 +1,10 @@
+# Basic BESS Optimizer runtime dependencies
+numpy>=1.26
+pandas>=2.0
+openpyxl>=3.1
+XlsxWriter>=3.1
+matplotlib>=3.8
+PuLP>=2.7
+chinesecalendar @ git+https://github.com/liriansu-opus/chinese-calendar.git@54efbd4b6d8736bcb26bb88d3cd76ddc4c083e84
+
+# T4-T8 report generation uses the workspace-provided Node.js artifact-tool runtime.
