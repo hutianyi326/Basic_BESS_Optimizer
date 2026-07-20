@@ -2,6 +2,81 @@ import pandas as pd
 import numpy as np
 import pulp as pl
 import os
+import json
+
+
+def resolve_output_file_path(output_dir, file_name):
+    """将配置中的输出目录与生成文件名组合，避免误写入目录的上一级。"""
+
+    dir_path = os.path.abspath(os.fspath(output_dir))
+    os.makedirs(dir_path, exist_ok=True)
+    return os.path.join(dir_path, file_name)
+
+
+def calculate_profit_metrics(
+    price,
+    power_charge,
+    power_discharge,
+    charging_cost,
+    charge_price=None,
+):
+    """按优化目标函数口径计算充电成本、放电收入和利润。
+
+    充电成本公式为：
+    ``Cost = Σ[(charge_price_t + charging_cost) × power_charge_t]``；
+    放电收入为 ``Income = Σ[price_t × power_discharge_t]``，利润为收入减成本。
+    """
+
+    price_array = np.asarray(price, dtype=float)
+    charge_array = np.asarray(power_charge, dtype=float)
+    discharge_array = np.asarray(power_discharge, dtype=float)
+    charge_price_array = price_array if charge_price is None else np.asarray(charge_price, dtype=float)
+    if not (len(price_array) == len(charge_array) == len(discharge_array) == len(charge_price_array)):
+        raise ValueError("价格、充电功率、放电功率和充电价格序列长度必须一致")
+    charging_cost_array = np.ones(len(price_array), dtype=float) * float(charging_cost)
+    cost = float(np.nansum((charge_price_array + charging_cost_array) * charge_array))
+    income = float(np.nansum(price_array * discharge_array))
+    return {"cost": cost, "income": income, "profit": income - cost}
+
+
+def resolve_effective_charge_price(execution_price, independent_charge_price=None):
+    """统一解析优化目标、盈利约束和结果统计使用的充电价格。
+
+    独立充电价格只有在长度与执行价格一致、全部为有限数值且并非全零时
+    才生效；任一条件不满足时整段回退到执行/放电价格，避免把缺失值替换
+    为零后制造虚假的免费充电机会。
+    """
+
+    execution = np.asarray(execution_price, dtype=float).reshape(-1)
+    if independent_charge_price is None:
+        return execution.copy(), False
+    try:
+        candidate = np.asarray(independent_charge_price, dtype=float).reshape(-1)
+    except (TypeError, ValueError):
+        return execution.copy(), False
+    is_valid = (
+        len(candidate) == len(execution)
+        and np.isfinite(candidate).all()
+        and not np.allclose(candidate, 0.0)
+    )
+    return (candidate.copy(), True) if is_valid else (execution.copy(), False)
+
+
+def validate_solver_status(status: str, context: str = "优化模型") -> str:
+    """确认求解状态为 Optimal，否则阻止继续读取不可靠的变量值。"""
+
+    if status != "Optimal":
+        raise RuntimeError(f"{context}求解未达到 Optimal 状态，实际状态: {status}")
+    return status
+
+
+def solve_and_validate(problem, context: str = "优化模型") -> str:
+    """执行 CBC 求解并统一校验返回状态。"""
+
+    problem.solve(pl.PULP_CBC_CMD(msg=0))
+    status = pl.LpStatus.get(problem.status, str(problem.status))
+    return validate_solver_status(status, context)
+
 
 class BessOptimizer:
     #def __init__(self, p_max=200000, battery_hour=2.0, dod=0.95, eff_charge=0.92, eff_discharge=0.92, charging_cost=0.15):
@@ -40,6 +115,7 @@ class BessOptimizer:
     def read_file(self, file_path, sheet_name='Input'):
         # 供 export_result 命名：本次循环读取的 Excel sheet 名
         self.last_input_sheet_name = str(sheet_name) if sheet_name is not None else "Input"
+        self.last_input_file_path = str(file_path)
         try:
             raw = pd.read_excel(file_path, sheet_name=sheet_name)
             # 当 sheet_name 为 list/None 等情况时，pandas 可能返回 dict[sheet_name, DataFrame]
@@ -67,9 +143,12 @@ class BessOptimizer:
 
         if self.data.shape[1]>10:
             print(f"数据包含 {self.data.shape[1]} 列，已成功读取充电价格数据。")
-            charging_price = self.data.iloc[:,10].values
-            # 检查charging_price中是否有有效值（非空且非全0）
-            has_valid_charge_price = np.any(charging_price !=0) and np.any(pd.notna(charging_price))
+            charging_price = pd.to_numeric(self.data.iloc[:, 10], errors="coerce").to_numpy()
+            # 整列必须为有限数值且非全零，否则统一回退执行电价。
+            _, has_valid_charge_price = resolve_effective_charge_price(
+                price_all_numeric,
+                charging_price,
+            )
             if not has_valid_charge_price:
                 print("充电价格列存在，但没有有效数据（全为0或NaN）。将使用默认充电成本。")
                 charging_price = np.array([]) #创建空数组
@@ -173,10 +252,10 @@ class BessOptimizer:
 
         # 3. 目标函数：最小化总成本（充电成本 - 放电收益）
         charging_cost_arr = np.ones(24) * self.charging_cost
-        if charge_price_seq is not None and len(charge_price_seq) ==24:
-            temp_charge_price = np.nan_to_num(charge_price_seq, nan=0.0)
-        else:
-            temp_charge_price = price 
+        temp_charge_price, used_independent_charge_price = resolve_effective_charge_price(
+            price,
+            charge_price_seq,
+        )
 
         obj = pl.lpSum([power_charge[i] * (temp_charge_price[i] + charging_cost_arr[i]) - power_discharge[i] * price[i] for i in range(24)])
         prob += obj
@@ -199,10 +278,16 @@ class BessOptimizer:
             prob += power_discharge[i] <= discharge_flag[i] * self.p_max
 
         #5 充放电收益最低约束
-        prob += pl.lpSum( [power_discharge[i] * price[i] - power_charge[i] * (price[i] + charging_cost_arr[i])] for i in range(24) ) >= 0  # 确保每天盈利
+        prob += pl.lpSum(
+            [
+                power_discharge[i] * price[i]
+                - power_charge[i] * (temp_charge_price[i] + charging_cost_arr[i])
+                for i in range(24)
+            ]
+        ) >= 0  # 与目标函数使用同一 effective_charge_price，确保模型口径日收益非负。
 
         #6 求解优化问题
-        prob.solve(pl.PULP_CBC_CMD(msg=0))
+        exit_status = solve_and_validate(prob, "单日优化")
 
         # 7. 输出结果
         power_charge_result = np.array([pl.value(power_charge[i])  or 0.0 for i in range(24)])
@@ -216,9 +301,16 @@ class BessOptimizer:
         
 
         # 9. 收益成本计算
-        cost = np.sum( price * power_charge_result)
-        income = np.sum( price * power_discharge_result)
-        profit = income - cost
+        metrics = calculate_profit_metrics(
+            price,
+            power_charge_result,
+            power_discharge_result,
+            self.charging_cost,
+            temp_charge_price,
+        )
+        cost = metrics["cost"]
+        income = metrics["income"]
+        profit = metrics["profit"]
 
         # 10. 冲放电量统计
         q_charge = np.sum(power_out[power_out < 0]) * -1 #充电量为负，取反
@@ -239,7 +331,9 @@ class BessOptimizer:
             "soc_rate": soc_rate,
             "soc_energy": soc_energy, 
             "daily_use_cycle": daily_use_cycle,
-            "exit_status": pl.LpStatus[prob.status]
+            "exit_status": exit_status,
+            "effective_charge_price": temp_charge_price,
+            "independent_charge_price_used": used_independent_charge_price,
         }
 
     def optimize_multi_day(
@@ -263,10 +357,10 @@ class BessOptimizer:
         soc = [pl.LpVariable(f"soc_{i}", lowBound=0, upBound=self.max_soc) for i in range(24)]
 
         charging_cost_arr = np.ones(24) * self.charging_cost
-        if charge_price_seq is not None and len(charge_price_seq) == 24:
-            temp_charge_price = np.nan_to_num(charge_price_seq, nan=0.0)
-        else:
-            temp_charge_price = price
+        temp_charge_price, used_independent_charge_price = resolve_effective_charge_price(
+            price,
+            charge_price_seq,
+        )
 
         # 当日成本（与 optimize_day 一致）
         obj_today = pl.lpSum(
@@ -317,7 +411,7 @@ class BessOptimizer:
             >= 0
         )
 
-        prob.solve(pl.PULP_CBC_CMD(msg=0))
+        exit_status = solve_and_validate(prob, "跨日优化")
 
         power_charge_result = np.array([pl.value(power_charge[i]) or 0.0 for i in range(24)])
         power_discharge_result = np.array([pl.value(power_discharge[i]) or 0.0 for i in range(24)])
@@ -328,9 +422,16 @@ class BessOptimizer:
         s_max = self.p_max / self.cycle
         soc_rate = soc_energy / s_max + (1 - self.dod)
 
-        cost = float(np.nansum(price * power_charge_result))
-        income = float(np.nansum(price * power_discharge_result))
-        profit = income - cost
+        metrics = calculate_profit_metrics(
+            price,
+            power_charge_result,
+            power_discharge_result,
+            self.charging_cost,
+            temp_charge_price,
+        )
+        cost = metrics["cost"]
+        income = metrics["income"]
+        profit = metrics["profit"]
 
         q_charge = float(np.sum(power_out[power_out < 0]) * -1)
         q_discharge = float(np.sum(power_out[power_out > 0]))
@@ -347,11 +448,13 @@ class BessOptimizer:
             "soc_rate": soc_rate,
             "soc_energy": soc_energy,
             "daily_use_cycle": daily_use_cycle,
-            "exit_status": pl.LpStatus[prob.status],
+            "exit_status": exit_status,
             # 跨天附加字段
             "final_soc": final_soc,
             "cross_day_expectation": float(cross_day_expectation) if isinstance(cross_day_expectation, (int, float)) else float(pl.value(cross_day_expectation)),
             "next_day_morning_price": next_day_morning_price,
+            "effective_charge_price": temp_charge_price,
+            "independent_charge_price_used": used_independent_charge_price,
         }
 
     def optimize_global(
@@ -384,10 +487,10 @@ class BessOptimizer:
             raise ValueError("optimize_global: 总时段 T 须为 24 的整数倍（整日历日数）。")
         N_days = T // 24
 
-        if charge_price_seq is not None and len(charge_price_seq) == T:
-            temp_charge_price = np.nan_to_num(np.asarray(charge_price_seq, dtype=float), nan=0.0)
-        else:
-            temp_charge_price = price.copy()
+        temp_charge_price, used_independent_charge_price = resolve_effective_charge_price(
+            price,
+            charge_price_seq,
+        )
 
         charging_cost_arr = np.ones(T) * self.charging_cost
 
@@ -442,7 +545,7 @@ class BessOptimizer:
         if final_soc is not None:
             prob += soc[T - 1] == float(final_soc)
 
-        prob.solve(pl.PULP_CBC_CMD(msg=0))
+        exit_status = solve_and_validate(prob, "全局优化")
 
         power_charge_result = np.array([pl.value(power_charge[i]) or 0.0 for i in range(T)])
         power_discharge_result = np.array([pl.value(power_discharge[i]) or 0.0 for i in range(T)])
@@ -451,9 +554,16 @@ class BessOptimizer:
         s_max = self.p_max / self.cycle
         soc_rate = soc_energy / s_max + (1 - self.dod)
 
-        cost = float(np.nansum(price * power_charge_result))
-        income = float(np.nansum(price * power_discharge_result))
-        profit = income - cost
+        metrics = calculate_profit_metrics(
+            price,
+            power_charge_result,
+            power_discharge_result,
+            self.charging_cost,
+            temp_charge_price,
+        )
+        cost = metrics["cost"]
+        income = metrics["income"]
+        profit = metrics["profit"]
 
         q_charge = float(np.sum(power_out[power_out < 0]) * -1.0)
         q_discharge = float(np.sum(power_out[power_out > 0]))
@@ -483,9 +593,11 @@ class BessOptimizer:
             "soc_rate": soc_rate,
             "soc_energy": soc_energy,
             "daily_use_cycle": horizon_avg_daily_use_cycle,
-            "exit_status": pl.LpStatus[prob.status],
+            "exit_status": exit_status,
             "T": T,
             "N_days": N_days,
+            "effective_charge_price": temp_charge_price,
+            "independent_charge_price_used": used_independent_charge_price,
             "daily_profit_check": daily_profit_check,
         }
     
@@ -504,7 +616,10 @@ class BessOptimizer:
         cycle_month= np.zeros(12)
 
         #判断charge_price是否有值
-        has_charge_price = isinstance(self.data.get("charging_price"), np.ndarray) and len(self.data["charging_price"]) > 0
+        _, has_charge_price = resolve_effective_charge_price(
+            self.data.get("Price_all", []),
+            self.data.get("charging_price"),
+        )
 
         # 判断开始和结束日期并确定日期范围
         # NOTE: Excel/数据源里 Date 可能混有空值/NaT；需要先做健壮的时间解析与过滤
@@ -659,7 +774,10 @@ class BessOptimizer:
         if not hasattr(self, "data") or not isinstance(self.data, dict) or "Date" not in self.data:
             raise ValueError("请先调用 read_file() 读取数据后再运行 run_global_annual。")
 
-        has_charge_price = isinstance(self.data.get("charging_price"), np.ndarray) and len(self.data["charging_price"]) > 0
+        _, has_charge_price = resolve_effective_charge_price(
+            self.data.get("Price_all", []),
+            self.data.get("charging_price"),
+        )
         all_date_raw = self.data["Date"]
         all_date = pd.to_datetime(all_date_raw, errors="coerce")
         valid_dates = pd.Series(all_date).dropna()
@@ -749,9 +867,17 @@ class BessOptimizer:
             pcharge = gres["power_charge"][t0:t1]
             pdis = gres["power_discharge"][t0:t1]
             pr = price[t0:t1]
-            cost_d = float(np.nansum(pr * pcharge))
-            income_d = float(np.nansum(pr * pdis))
-            profit_d = income_d - cost_d
+            charge_price_d = charge_seq[t0:t1] if charge_seq is not None else pr
+            metrics = calculate_profit_metrics(
+                pr,
+                pcharge,
+                pdis,
+                self.charging_cost,
+                charge_price_d,
+            )
+            cost_d = metrics["cost"]
+            income_d = metrics["income"]
+            profit_d = metrics["profit"]
             q_charge_d = float(np.sum(po[po < 0]) * -1.0)
             q_discharge_d = float(np.sum(po[po > 0]))
             daily_use_d = q_discharge_d / (self.p_max * self.battery_hour * self.dod * self.eff_charge)
@@ -781,7 +907,18 @@ class BessOptimizer:
 
         return daily_result_dict
 
-    def export_result(self, result, file_path, grid_usage_fee=None, profit_discount=0.9, input_sheet_name=None):
+    def export_result(
+        self,
+        result,
+        file_path,
+        grid_usage_fee=None,
+        profit_discount=0.9,
+        input_sheet_name=None,
+        optimization_strategy="unknown",
+        run_metadata=None,
+    ):
+        """导出优化结果，并写入支持自动可比性检查的运行元数据。"""
+
         # 若未传入网损/使用费，默认用 charging_cost
         if grid_usage_fee is None:
             grid_usage_fee = self.charging_cost
@@ -804,18 +941,7 @@ class BessOptimizer:
         
         
 
-        if os.path.dirname(file_path):
-            dir_path = os.path.dirname(file_path)
-            if not os.path.exists(dir_path):
-                try:
-                    os.makedirs(dir_path, exist_ok=True)
-                    print(f"目录 {dir_path} 创建成功。")
-                except Exception as e:
-                    print(f"创建目录 {dir_path} 失败: {e}")
-                    dir_path = ""  # 回退到当前目录
-            full_path = os.path.join(dir_path, file_name)
-        else:
-            full_path = file_name
+        full_path = resolve_output_file_path(file_path, file_name)
         print(f"正在导出结果到: {full_path}")
 
         #聚合月度数据
@@ -850,7 +976,10 @@ class BessOptimizer:
         profit_year = sum(data["profit"] for data in yearly_monthly_data.values())
         capacity0 = self.p_max * self.battery_hour
         capacity = capacity0 * self.dod
-        has_charge_price = isinstance(self.data.get("charging_price"), np.ndarray) and len(self.data["charging_price"]) > 0
+        _, has_charge_price = resolve_effective_charge_price(
+            self.data.get("Price_all", []),
+            self.data.get("charging_price"),
+        )
         #获取开始结束日期
         all_dates = []
         for day_data in result.values():
@@ -863,6 +992,44 @@ class BessOptimizer:
         else:
             start_date = "Unknown"
             end_date = "Unknown"
+
+        config_file = self.config.get("file", {}) if isinstance(self.config, dict) else {}
+        run_metadata = dict(run_metadata or {})
+        metadata_values = {
+            "schema_version": "1.0",
+            "metadata_type": "BESS_OPTIMIZER_RUN",
+            "input_file": getattr(self, "last_input_file_path", config_file.get("input_file", "")),
+            "input_sheet": sheet_src,
+            "price_column": "G",
+            "price_unit": "RMB/kWh",
+            "price_mode": "separate_charging_price" if has_charge_price else "single_price",
+            "optimization_strategy": optimization_strategy,
+            "result_start_date": str(start_date),
+            "result_end_date": str(end_date),
+            "result_days": len(result),
+            "power_kw": self.p_max,
+            "capacity_kwh": capacity0,
+            "usable_capacity_kwh": capacity,
+            "battery_hour": self.battery_hour,
+            "dod": self.dod,
+            "eff_charge": self.eff_charge,
+            "eff_discharge": self.eff_discharge,
+            "charging_cost": self.charging_cost,
+            "charging_cost_semantics": "objective_additive_cost",
+            "grid_usage_fee_per_kwh": grid_usage_fee,
+            "profit_discount": profit_discount,
+            "detail_profit_semantics": "raw_objective_profit",
+            "detail_profit_includes_charging_cost": True,
+            "detail_profit_includes_grid_usage_fee": False,
+            "detail_profit_includes_discount": False,
+        }
+        metadata_values.update(run_metadata)
+        metadata_rows = []
+        for key, value in metadata_values.items():
+            if isinstance(value, (dict, list, tuple)):
+                value = json.dumps(value, ensure_ascii=False)
+            metadata_rows.append([key, value])
+        df_metadata = pd.DataFrame(metadata_rows, columns=["Parameter", "Value"])
         
         #显示第一行的结果
         column_total =["BESS POWER (kw)",
@@ -1132,6 +1299,13 @@ class BessOptimizer:
                 worksheet_detail.freeze_panes(1, 0)
                 worksheet_detail.set_row(0, None, fmt_header)
                 worksheet_detail.set_column('M:Z', 12, fmt_center)
+
+                df_metadata.to_excel(writer, sheet_name="Run_Metadata", startrow=0, index=False, header=True)
+                worksheet_metadata = writer.sheets["Run_Metadata"]
+                worksheet_metadata.freeze_panes(1, 0)
+                worksheet_metadata.set_row(0, None, fmt_header)
+                worksheet_metadata.set_column('A:A', 38, fmt_text)
+                worksheet_metadata.set_column('B:B', 48, fmt_center)
               
             
         
@@ -1159,7 +1333,10 @@ class BessOptimizer:
         if not hasattr(self, "data") or not isinstance(self.data, dict) or "Date" not in self.data:
             raise ValueError("请先调用 read_file() 读取数据后再运行 run_multi_annual。")
 
-        has_charge_price = isinstance(self.data.get("charging_price"), np.ndarray) and len(self.data["charging_price"]) > 0
+        _, has_charge_price = resolve_effective_charge_price(
+            self.data.get("Price_all", []),
+            self.data.get("charging_price"),
+        )
 
         all_date_raw = self.data["Date"]
         all_date = pd.to_datetime(all_date_raw, errors="coerce")
@@ -1277,4 +1454,3 @@ class BessOptimizer:
        
 
 
-    
