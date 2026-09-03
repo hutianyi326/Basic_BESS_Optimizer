@@ -137,6 +137,12 @@ LP_times, day_actual
 
 只有长度与记录数一致的数组参与统一过滤和排序。
 
+`read_file` 同时兼容旧版至少 7 列位置格式和标准 3 列日期/小时/电价格式。标准 3 列格式自动从日期生成 `Load_month`、`Load_day`，并将价格来源记录为 C 列。
+
+### 6.3 欧洲日前电价整理数据流
+
+`SRC/nordic_price_processing.py` 读取 `DATA/Finland` 和 `DATA/Sweden` 下的年度源工作簿，解析区间起点，按本地日期/小时聚合，并将 EUR/MWh 转为 EUR/kWh。`SRC/build_nordic_price_inputs.mjs` 使用工作区表格工具分别导出芬兰和瑞典工作簿；每个工作簿包含小时主表、质量检查和说明三个工作表。`DATA` 保持只读，中间 JSON 和最终 Excel 均写入 `OUTPUTS`。
+
 ### 6.2 日度结果契约
 
 三种年度运行方法均返回以顺序日编号为键的字典：
@@ -502,12 +508,14 @@ simple_spot_arbitrage_ratio
 
 ```text
 charge_price = 独立充电价格（存在时）或执行/放电电价
-Cost = Σ[(charge_price + charging_cost) × power_charge]
+EnergyCost = Σ[charge_price × power_charge]
+ChargingMarketFee = Σ[charging_cost × power_charge]
+TotalCost = EnergyCost + ChargingMarketFee
 Income = Σ[discharge_price × power_discharge]
-Profit = Income - Cost
+Profit = Income - TotalCost
 ```
 
-该函数由单日、跨日和全局日度拆分共同调用，避免同一参数在不同策略中产生不同收益口径。`export_result` 的电网使用费和收益折扣仍只作用于月度/调整后汇总字段，原始 `Detail` 字段保持可审计的模型收益。
+该函数由单日、跨日和全局日度拆分共同调用，避免同一参数在不同策略中产生不同收益口径。结果字典中的 `cost` 保留为含市场费用的 `TotalCost`，而 `energy_cost`、`charging_market_fee` 和 `total_cost` 分别提供拆分字段。`export_result` 的实际平均充电电价和月度价差只使用 `EnergyCost`，不会把市场费用伪装成电价；电网使用费和收益折扣仍只作用于月度/调整后汇总字段，原始 `Detail` 利润保持可审计的模型收益。
 
 单日模型的非负收益约束必须调用或复用同一充电价格回退结果，不得直接使用执行电价替代已生效的独立充电价格。目标函数、非负收益约束和 `calculate_profit_metrics` 三处应使用同一 `effective_charge_price` 序列。
 

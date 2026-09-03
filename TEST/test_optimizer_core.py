@@ -65,6 +65,65 @@ class ProjectConfigTests(unittest.TestCase):
             self.assertTrue(configured_dir.exists())
 
 
+class InputFormatTests(unittest.TestCase):
+    """验证标准三列日期、小时、电价输入可以直接进入优化器。"""
+
+    @patch("Single_day_OPT_COST.pd.read_excel")
+    def test_three_column_price_sheet_is_normalized(self, read_excel):
+        """三列输入应自动补齐月份和日期字段，并使用 C 列电价。"""
+
+        import pandas as pd
+        from Single_day_OPT_COST import BessOptimizer
+
+        dates = pd.date_range("2026-01-01", periods=24, freq="h")
+        read_excel.return_value = pd.DataFrame(
+            {
+                "日期": dates.normalize(),
+                "小时": dates.hour,
+                "小时平均电价（元/千瓦时）": [0.2] * 24,
+            }
+        )
+        optimizer = BessOptimizer({"system": {"p_max": 100, "battery_hour": 4}})
+        data = optimizer.read_file("input.xlsx", "Sheet2")
+
+        self.assertEqual(len(data["Date"]), 24)
+        self.assertEqual(data["Load_month"][0], 1)
+        self.assertEqual(data["Load_day"][0], 1)
+        self.assertEqual(data["Load_hour"][23], 23)
+        self.assertAlmostEqual(float(data["Price_all"][0]), 0.2)
+        self.assertEqual(optimizer.last_price_column, "C")
+
+    @patch("Single_day_OPT_COST.pd.read_excel")
+    def test_legacy_input_with_numpy_charge_price_is_normalized(self, read_excel):
+        """旧版多列输入的可选充电价格列应兼容 NumPy 数组返回值。"""
+
+        import pandas as pd
+        from Single_day_OPT_COST import BessOptimizer
+
+        dates = pd.date_range("2026-01-01", periods=24, freq="h")
+        read_excel.return_value = pd.DataFrame(
+            {
+                0: dates,
+                1: [1] * 24,
+                2: [1] * 24,
+                3: list(range(24)),
+                4: [100] * 24,
+                5: [1] * 24,
+                6: [0.2] * 24,
+                7: [1000] * 24,
+                8: [1000] * 24,
+                9: [1] * 24,
+                10: [0.1] * 24,
+            }
+        )
+        optimizer = BessOptimizer({"system": {"p_max": 100, "battery_hour": 4}})
+        data = optimizer.read_file("input.xlsx", "Input")
+
+        self.assertEqual(len(data["charging_price"]), 24)
+        self.assertAlmostEqual(float(data["charging_price"][0]), 0.1)
+        self.assertEqual(optimizer.last_price_column, "G")
+
+
 class SolverStatusTests(unittest.TestCase):
     """验证 T9 的求解状态保护。"""
 
@@ -82,6 +141,84 @@ class SolverStatusTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "Infeasible"):
             validate_solver_status("Infeasible", "测试模型")
+
+
+class CostMetricTests(unittest.TestCase):
+    """验证实际购电成本与充电市场费用的拆分口径。"""
+
+    def test_charge_cost_components_do_not_mix_market_fee_into_energy_price(self):
+        """实际购电成本应只使用电价，市场费用单独计入含费用总成本。"""
+
+        import numpy as np
+        from Single_day_OPT_COST import calculate_profit_metrics
+
+        metrics = calculate_profit_metrics(
+            price=np.array([0.0, 0.5]),
+            power_charge=np.array([10.0, 0.0]),
+            power_discharge=np.array([0.0, 8.0]),
+            charging_cost=0.2,
+        )
+
+        self.assertAlmostEqual(metrics["energy_cost"], 0.0)
+        self.assertAlmostEqual(metrics["charging_market_fee"], 2.0)
+        self.assertAlmostEqual(metrics["total_cost"], 2.0)
+        self.assertAlmostEqual(metrics["cost"], metrics["total_cost"])
+        self.assertAlmostEqual(metrics["profit"], 2.0)
+
+    def test_export_reports_raw_average_charge_price(self):
+        """月度导出应将实际购电成本用于平均充电电价。"""
+
+        import numpy as np
+        import pandas as pd
+        from Single_day_OPT_COST import BessOptimizer
+
+        optimizer = BessOptimizer(
+            {
+                "system": {
+                    "p_max": 10,
+                    "battery_hour": 2,
+                    "charging_cost": 0.2,
+                }
+            }
+        )
+        optimizer.data = {"Price_all": np.array([0.0])}
+        optimizer.last_input_sheet_name = "Test"
+        result = {
+            1: {
+                "year": 2026,
+                "month": 1,
+                "day": 1,
+                "date": "2026/01/01",
+                "profit": 2.0,
+                "income": 4.0,
+                "cost": 2.0,
+                "energy_cost": 0.0,
+                "charging_market_fee": 2.0,
+                "total_cost": 2.0,
+                "q_charge": 10.0,
+                "q_discharge": 8.0,
+                "daily_use_cycle": 1.0,
+                "soc_rate": np.zeros(1),
+                "soc_energy": np.zeros(1),
+            }
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = optimizer.export_result(
+                result,
+                temp_dir,
+                grid_usage_fee=0.0,
+                profit_discount=1.0,
+                input_sheet_name="Test",
+            )
+            with pd.ExcelFile(output_path) as workbook:
+                summary_sheet = workbook.sheet_names[0]
+            monthly = pd.read_excel(output_path, sheet_name=summary_sheet, skiprows=5)
+
+        self.assertAlmostEqual(monthly.loc[0, "Monthly Charge Cost (RMB)"], 0.0)
+        self.assertAlmostEqual(monthly.loc[0, "Monthly Charging Market Fee (RMB)"], 2.0)
+        self.assertAlmostEqual(monthly.loc[0, "Monthly Total Charging Cost (RMB)"], 2.0)
+        self.assertAlmostEqual(monthly.loc[0, "Monthly Average Charging Price (RMB/kWh)"], 0.0)
 
 
 @unittest.skipUnless(
@@ -125,6 +262,11 @@ class OptimizerSmokeTests(unittest.TestCase):
         self.assertEqual(result["independent_charge_price_used"], used)
         np.testing.assert_allclose(result["effective_charge_price"], effective_price)
         self.assertAlmostEqual(result["cost"], expected_cost, places=6)
+        expected_energy_cost = float(np.sum(effective_price * charge))
+        expected_market_fee = 0.1 * float(np.sum(charge))
+        self.assertAlmostEqual(result["energy_cost"], expected_energy_cost, places=6)
+        self.assertAlmostEqual(result["charging_market_fee"], expected_market_fee, places=6)
+        self.assertAlmostEqual(result["total_cost"], expected_cost, places=6)
         self.assertAlmostEqual(result["income"], expected_income, places=6)
         self.assertAlmostEqual(result["profit"], expected_income - expected_cost, places=6)
         self.assertGreaterEqual(result["profit"], -1e-7)

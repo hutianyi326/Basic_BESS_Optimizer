@@ -22,9 +22,12 @@ def calculate_profit_metrics(
 ):
     """按优化目标函数口径计算充电成本、放电收入和利润。
 
-    充电成本公式为：
-    ``Cost = Σ[(charge_price_t + charging_cost) × power_charge_t]``；
-    放电收入为 ``Income = Σ[price_t × power_discharge_t]``，利润为收入减成本。
+    将电能购电成本与充电市场费用分别核算：
+    ``EnergyCost = Σ[charge_price_t × power_charge_t]``；
+    ``MarketFee = Σ[charging_cost_t × power_charge_t]``；
+    ``TotalCost = EnergyCost + MarketFee``。其中 ``cost`` 保留为含市场费用的
+    总成本，以保持 MILP 目标函数和利润约束的既有口径；导出层使用拆分后的
+    字段计算实际平均购电电价。
     """
 
     price_array = np.asarray(price, dtype=float)
@@ -34,9 +37,19 @@ def calculate_profit_metrics(
     if not (len(price_array) == len(charge_array) == len(discharge_array) == len(charge_price_array)):
         raise ValueError("价格、充电功率、放电功率和充电价格序列长度必须一致")
     charging_cost_array = np.ones(len(price_array), dtype=float) * float(charging_cost)
-    cost = float(np.nansum((charge_price_array + charging_cost_array) * charge_array))
+    energy_cost = float(np.nansum(charge_price_array * charge_array))
+    charging_market_fee = float(np.nansum(charging_cost_array * charge_array))
+    total_cost = energy_cost + charging_market_fee
     income = float(np.nansum(price_array * discharge_array))
-    return {"cost": cost, "income": income, "profit": income - cost}
+    return {
+        # cost 是 MILP 目标函数使用的含市场费用总成本，兼容既有调用方。
+        "cost": total_cost,
+        "energy_cost": energy_cost,
+        "charging_market_fee": charging_market_fee,
+        "total_cost": total_cost,
+        "income": income,
+        "profit": income - total_cost,
+    }
 
 
 def resolve_effective_charge_price(execution_price, independent_charge_price=None):
@@ -104,6 +117,9 @@ class BessOptimizer:
         self.eff_charge = default_config["eff_charge"]
         self.eff_discharge = default_config["eff_discharge"]
         self.charging_cost = default_config["charging_cost"]
+        # 允许相同 MILP 模型使用非人民币价格序列，并在结果表中保持单位一致。
+        self.currency_code = default_config.get("currency_code", "RMB")
+        self.price_unit = default_config.get("price_unit", f"{self.currency_code}/kWh")
         # 跨天 SOC 限制参数
         self.max_cross_day_soc_ratio = default_config["max_cross_day_soc_ratio"]
         self.max_soc = self.p_max * self.battery_hour * self.dod
@@ -112,7 +128,42 @@ class BessOptimizer:
         self.config = config if config is not None else {}
 
 
+    def _normalize_input_frame(self, raw):
+        """将旧版 7 列输入和标准 3 列输入统一为优化器字段。"""
+
+        if raw.shape[1] >= 7:
+            date_values = raw.iloc[:, 0]
+            date_cols = pd.to_datetime(date_values, dayfirst=False, errors="coerce")
+            month_values = raw.iloc[:, 1].to_numpy()
+            day_values = raw.iloc[:, 2].to_numpy()
+            hour_values = raw.iloc[:, 3].to_numpy()
+            price_values = raw.iloc[:, 6].to_numpy()
+            price_column = "G"
+            charge_values = raw.iloc[:, 10].to_numpy() if raw.shape[1] > 10 else np.array([])
+        elif raw.shape[1] == 3:
+            date_cols = pd.to_datetime(raw.iloc[:, 0], dayfirst=False, errors="coerce")
+            month_values = date_cols.dt.month.to_numpy()
+            day_values = date_cols.dt.day.to_numpy()
+            hour_values = raw.iloc[:, 1].to_numpy()
+            price_values = raw.iloc[:, 2].to_numpy()
+            price_column = "C"
+            charge_values = np.array([])
+        else:
+            raise ValueError("输入工作表必须是旧版至少 7 列格式，或标准 3 列（日期、小时、电价）格式")
+
+        return {
+            "date": date_cols,
+            "month": month_values,
+            "day": day_values,
+            "hour": hour_values,
+            "price": price_values,
+            "charge_price": charge_values,
+            "price_column": price_column,
+        }
+
     def read_file(self, file_path, sheet_name='Input'):
+        """读取 Excel 电价数据，清洗无效记录并统一为内部数组结构。"""
+
         # 供 export_result 命名：本次循环读取的 Excel sheet 名
         self.last_input_sheet_name = str(sheet_name) if sheet_name is not None else "Input"
         self.last_input_file_path = str(file_path)
@@ -123,27 +174,30 @@ class BessOptimizer:
                 if not raw:
                     raise ValueError("读取到空的 sheet 字典（未包含任何 sheet 数据）")
                 raw = pd.concat(list(raw.values()), ignore_index=True)
-            self.data = raw
-            print(f"成功读取数据，共 {len(self.data)} 条记录。")
+            normalized = self._normalize_input_frame(raw)
+            print(f"成功读取数据，共 {len(raw)} 条记录。")
         except Exception as e:
             raise RuntimeError(f"读取文件失败: {e}") from e
 
-        date_cols = pd.to_datetime(self.data.iloc[:, 0], format="%Y/%m/%d", dayfirst=False, errors="coerce")
+        date_cols = normalized["date"]
         year_cols = date_cols.dt.year
         n_rows = len(date_cols)
 
-        # 统一清洗：hour(Load_hour) 与 电价列 转为数值，空/文本为 NaN
-        hour_numeric = pd.to_numeric(self.data.iloc[:, 3], errors="coerce").to_numpy()  # 小时
-        price_all_numeric = pd.to_numeric(self.data.iloc[:, 6], errors="coerce").to_numpy()  # 电价
+        # 统一清洗：hour(Load_hour) 与电价列转为数值，空/文本为 NaN
+        hour_numeric = np.asarray(pd.to_numeric(normalized["hour"], errors="coerce"))
+        price_all_numeric = np.asarray(pd.to_numeric(normalized["price"], errors="coerce"))
+        self.last_price_column = normalized["price_column"]
 
         # 有效行：该行 hour 与 price_all 均有数字值（非 NaN）
         data_day_check = (pd.notna(hour_numeric) & pd.notna(price_all_numeric)).astype(int)
         valid_len = int(np.sum(data_day_check))
         invalid_len = n_rows - valid_len
 
-        if self.data.shape[1]>10:
-            print(f"数据包含 {self.data.shape[1]} 列，已成功读取充电价格数据。")
-            charging_price = pd.to_numeric(self.data.iloc[:, 10], errors="coerce").to_numpy()
+        charge_values = normalized["charge_price"]
+        if len(charge_values) == n_rows:
+            print("输入数据包含可选充电价格列，开始校验其有效性。")
+            # 兼容 Pandas 对 NumPy 数组输入直接返回 ndarray 的行为。
+            charging_price = np.asarray(pd.to_numeric(charge_values, errors="coerce"))
             # 整列必须为有限数值且非全零，否则统一回退执行电价。
             _, has_valid_charge_price = resolve_effective_charge_price(
                 price_all_numeric,
@@ -162,9 +216,9 @@ class BessOptimizer:
         self.data = {
               "Date": date_cols.values,
               "Year": year_cols.values,
-              "Load_month": self.data.iloc[:,1].values,
-              "Load_day": self.data.iloc[:,2].values,
-              "Load_hour": self.data.iloc[:,3].values,
+              "Load_month": normalized["month"],
+              "Load_day": normalized["day"],
+              "Load_hour": hour_numeric,
               "Price_all": price_all_numeric,
               "data_day_check": data_day_check,
               "charging_price": charging_price if len(charging_price) == n_rows else np.array([]),
@@ -309,6 +363,9 @@ class BessOptimizer:
             temp_charge_price,
         )
         cost = metrics["cost"]
+        energy_cost = metrics["energy_cost"]
+        charging_market_fee = metrics["charging_market_fee"]
+        total_cost = metrics["total_cost"]
         income = metrics["income"]
         profit = metrics["profit"]
 
@@ -324,7 +381,10 @@ class BessOptimizer:
         return {
             "profit": profit,
             "income": income,
-            "cost": cost, 
+            "cost": cost,
+            "energy_cost": energy_cost,
+            "charging_market_fee": charging_market_fee,
+            "total_cost": total_cost,
             "q_charge": q_charge,
             "q_discharge": q_discharge,
             "power_out": power_out,
@@ -430,6 +490,9 @@ class BessOptimizer:
             temp_charge_price,
         )
         cost = metrics["cost"]
+        energy_cost = metrics["energy_cost"]
+        charging_market_fee = metrics["charging_market_fee"]
+        total_cost = metrics["total_cost"]
         income = metrics["income"]
         profit = metrics["profit"]
 
@@ -442,6 +505,9 @@ class BessOptimizer:
             "profit": profit,
             "income": income,
             "cost": cost,
+            "energy_cost": energy_cost,
+            "charging_market_fee": charging_market_fee,
+            "total_cost": total_cost,
             "q_charge": q_charge,
             "q_discharge": q_discharge,
             "power_out": power_out,
@@ -562,6 +628,9 @@ class BessOptimizer:
             temp_charge_price,
         )
         cost = metrics["cost"]
+        energy_cost = metrics["energy_cost"]
+        charging_market_fee = metrics["charging_market_fee"]
+        total_cost = metrics["total_cost"]
         income = metrics["income"]
         profit = metrics["profit"]
 
@@ -585,6 +654,9 @@ class BessOptimizer:
             "profit": profit,
             "income": income,
             "cost": cost,
+            "energy_cost": energy_cost,
+            "charging_market_fee": charging_market_fee,
+            "total_cost": total_cost,
             "q_charge": q_charge,
             "q_discharge": q_discharge,
             "power_out": power_out,
@@ -697,6 +769,9 @@ class BessOptimizer:
                 "profit": opt_res["profit"],
                 "income": opt_res["income"],
                 "cost": opt_res["cost"],
+                "energy_cost": opt_res["energy_cost"],
+                "charging_market_fee": opt_res["charging_market_fee"],
+                "total_cost": opt_res["total_cost"],
                 "q_charge": opt_res["q_charge"],
                 "q_discharge": opt_res["q_discharge"],
                 "daily_use_cycle": opt_res["daily_use_cycle"],
@@ -743,7 +818,7 @@ class BessOptimizer:
         use_hour_year = np.sum(use_hour2,axis=0)
 
         print("\n年度优化完成。")
-        print(f"年度总利润: {profit_year:.2f} RMB")
+        print(f"年度总利润: {profit_year:.2f} {self.currency_code}")
         print(f"年度总充电量: {q_charge_annual:.2f} kWh")
         print(f"年度总放电量: {q_discharge_annual:.2f} kWh")
         print(f"年度总充电小时: {use_hour1:.2f} 小时")
@@ -876,6 +951,9 @@ class BessOptimizer:
                 charge_price_d,
             )
             cost_d = metrics["cost"]
+            energy_cost_d = metrics["energy_cost"]
+            charging_market_fee_d = metrics["charging_market_fee"]
+            total_cost_d = metrics["total_cost"]
             income_d = metrics["income"]
             profit_d = metrics["profit"]
             q_charge_d = float(np.sum(po[po < 0]) * -1.0)
@@ -892,6 +970,9 @@ class BessOptimizer:
                 "profit": profit_d,
                 "income": income_d,
                 "cost": cost_d,
+                "energy_cost": energy_cost_d,
+                "charging_market_fee": charging_market_fee_d,
+                "total_cost": total_cost_d,
                 "q_charge": q_charge_d,
                 "q_discharge": q_discharge_d,
                 "daily_use_cycle": daily_use_d,
@@ -900,7 +981,7 @@ class BessOptimizer:
             }
 
         profit_year = gres["profit"]
-        print(f"全局目标对应年度总利润（全序列加总）: {profit_year:.2f} RMB")
+        print(f"全局目标对应年度总利润（全序列加总）: {profit_year:.2f} {self.currency_code}")
         if enforce_daily_profit and len(gres.get("daily_profit_check", [])):
             mn, mx = float(np.min(gres["daily_profit_check"])), float(np.max(gres["daily_profit_check"]))
             print(f"各日充放电差收益（日内约束校核）范围: [{mn:.2f}, {mx:.2f}] RMB")
@@ -916,6 +997,8 @@ class BessOptimizer:
         input_sheet_name=None,
         optimization_strategy="unknown",
         run_metadata=None,
+        currency_code=None,
+        price_unit=None,
     ):
         """导出优化结果，并写入支持自动可比性检查的运行元数据。"""
 
@@ -944,21 +1027,47 @@ class BessOptimizer:
         full_path = resolve_output_file_path(file_path, file_name)
         print(f"正在导出结果到: {full_path}")
 
-        #聚合月度数据
-        #构建结果中年-月的字典
+        # 聚合月度数据。旧版结果可能只有含费用的 cost 字段，因此保留兼容兜底。
+        def get_cost_components(day_data):
+            """读取单日实际购电成本、市场费用和含费用总成本。"""
+
+            q_charge = float(day_data.get("q_charge", 0.0))
+            total_cost = float(day_data.get("total_cost", day_data.get("cost", 0.0)))
+            market_fee = float(
+                day_data.get("charging_market_fee", self.charging_cost * q_charge)
+            )
+            energy_cost = float(day_data.get("energy_cost", total_cost - market_fee))
+            return energy_cost, market_fee, total_cost
+
+        # 构建结果中年-月的字典
         yearly_monthly_data ={}
         for day_data in result.values():
             year = day_data.get("year", "Unknown")
             month = day_data.get("month", "Unknown")
             key =(year, month)
             if key not in yearly_monthly_data:
-                yearly_monthly_data[key] = {"year":year,"month": month, "lp_times": 0, "cycle": 0, "q_charge": 0, "q_discharge": 0, "cost": 0, "income": 0, "profit": 0}
+                yearly_monthly_data[key] = {
+                    "year": year,
+                    "month": month,
+                    "lp_times": 0,
+                    "cycle": 0,
+                    "q_charge": 0,
+                    "q_discharge": 0,
+                    "energy_cost": 0,
+                    "charging_market_fee": 0,
+                    "total_cost": 0,
+                    "income": 0,
+                    "profit": 0,
+                }
             # 月度 LP_times：以“优化到的天数”计（每个 day_data 代表一个优化周期）
             yearly_monthly_data[key]["lp_times"] += 1
             yearly_monthly_data[key]["cycle"] += day_data["daily_use_cycle"]
             yearly_monthly_data[key]["q_charge"] += day_data["q_charge"]
             yearly_monthly_data[key]["q_discharge"] += day_data["q_discharge"]
-            yearly_monthly_data[key]["cost"] += day_data["cost"]
+            energy_cost, market_fee, total_cost = get_cost_components(day_data)
+            yearly_monthly_data[key]["energy_cost"] += energy_cost
+            yearly_monthly_data[key]["charging_market_fee"] += market_fee
+            yearly_monthly_data[key]["total_cost"] += total_cost
             yearly_monthly_data[key]["income"] += day_data["income"]
             yearly_monthly_data[key]["profit"] += day_data["profit"]    
             
@@ -971,7 +1080,9 @@ class BessOptimizer:
         cycle_year = sum(data["cycle"] for data in yearly_monthly_data.values())
         q_charge_year = sum(data["q_charge"] for data in yearly_monthly_data.values())
         q_discharge_year = sum(data["q_discharge"] for data in yearly_monthly_data.values())
-        cost_year = sum(data["cost"] for data in yearly_monthly_data.values())          
+        energy_cost_year = sum(data["energy_cost"] for data in yearly_monthly_data.values())
+        market_fee_year = sum(data["charging_market_fee"] for data in yearly_monthly_data.values())
+        total_cost_year = sum(data["total_cost"] for data in yearly_monthly_data.values())
         income_year = sum(data["income"] for data in yearly_monthly_data.values())
         profit_year = sum(data["profit"] for data in yearly_monthly_data.values())
         capacity0 = self.p_max * self.battery_hour
@@ -995,13 +1106,15 @@ class BessOptimizer:
 
         config_file = self.config.get("file", {}) if isinstance(self.config, dict) else {}
         run_metadata = dict(run_metadata or {})
+        currency_code = currency_code or self.currency_code
+        price_unit = price_unit or self.price_unit
         metadata_values = {
-            "schema_version": "1.0",
+            "schema_version": "1.1",
             "metadata_type": "BESS_OPTIMIZER_RUN",
             "input_file": getattr(self, "last_input_file_path", config_file.get("input_file", "")),
             "input_sheet": sheet_src,
-            "price_column": "G",
-            "price_unit": "RMB/kWh",
+            "price_column": getattr(self, "last_price_column", "G"),
+            "price_unit": price_unit,
             "price_mode": "separate_charging_price" if has_charge_price else "single_price",
             "optimization_strategy": optimization_strategy,
             "result_start_date": str(start_date),
@@ -1016,6 +1129,8 @@ class BessOptimizer:
             "eff_discharge": self.eff_discharge,
             "charging_cost": self.charging_cost,
             "charging_cost_semantics": "objective_additive_cost",
+            "charge_energy_cost_semantics": "raw_purchase_price_only",
+            "charging_market_fee_semantics": "charging_cost_per_kwh_of_charge",
             "grid_usage_fee_per_kwh": grid_usage_fee,
             "profit_discount": profit_discount,
             "detail_profit_semantics": "raw_objective_profit",
@@ -1045,7 +1160,9 @@ class BessOptimizer:
                          "LP_times",
                          "Total Profit",
                          "Total Discharge Income",
-                         "Total Charge Cost",
+                         "Total Energy Charge Cost",
+                         "Total Charging Market Fee",
+                         "Total Charging Cost (incl. Market Fee)",
                          "Total Discharge Quantity",
                          "Total Charge Quantity",
                          "Total Use Cycle"]    
@@ -1062,7 +1179,9 @@ class BessOptimizer:
                         lp_times_year,
                         profit_year,
                         income_year,
-                        cost_year,
+                        energy_cost_year,
+                        market_fee_year,
+                        total_cost_year,
                         q_discharge_year,
                         q_charge_year,
                         cycle_year]]
@@ -1079,10 +1198,13 @@ class BessOptimizer:
             monthly_cycle = data["cycle"]
             monthly_q_charge = data["q_charge"]
             monthly_q_discharge = data["q_discharge"]
-            monthly_cost = data["cost"]
+            monthly_energy_cost = data["energy_cost"]
+            monthly_market_fee = data["charging_market_fee"]
+            monthly_total_cost = data["total_cost"]
             monthly_income = data["income"]
             monthly_profit = data["profit"]
-            monthly_charging_price = monthly_cost / monthly_q_charge if monthly_q_charge > 0 else 0
+            # 平均充电电价只反映实际购电成本，不把市场费用重复计入电价。
+            monthly_charging_price = monthly_energy_cost / monthly_q_charge if monthly_q_charge > 0 else 0
             monthly_discharge_price = monthly_income / monthly_q_discharge if monthly_q_discharge > 0 else 0
             price_threshold = monthly_discharge_price - monthly_charging_price
             monthly_profit_after_discount = monthly_profit * profit_discount
@@ -1098,7 +1220,9 @@ class BessOptimizer:
                 monthly_cycle,
                 monthly_q_charge,
                 monthly_q_discharge,
-                monthly_cost,
+                monthly_energy_cost,
+                monthly_market_fee,
+                monthly_total_cost,
                 monthly_income,
                 monthly_profit,
                 monthly_charging_price,
@@ -1116,19 +1240,21 @@ class BessOptimizer:
                           "Monthly Use Cycle",
                           "Monthly Charge Quantity (kWh)",
                           "Monthly Discharge Quantity (kWh)",
-                          "Monthly Charge Cost (RMB)",
-                          "Monthly Discharge Income (RMB)",
-                          "Monthly Profit (RMB)",
-                          "Monthly Average Charging Price (RMB/kWh)",
-                          "Monthly Average Discharge Price (RMB/kWh)",
-                          "Monthly Price Threshold (RMB/kWh)",
-                          "Monthly Profit After Discount (RMB)",
-                          "Monthly Grid Usage Fee (RMB)",
-                          "Monthly Total Arbitrage Profit (RMB)",
-                          "Monthly Profit per kWh (RMB/kWh)"]
+                          f"Monthly Charge Cost ({currency_code})",
+                          f"Monthly Charging Market Fee ({currency_code})",
+                          f"Monthly Total Charging Cost ({currency_code})",
+                          f"Monthly Discharge Income ({currency_code})",
+                          f"Monthly Profit ({currency_code})",
+                          f"Monthly Average Charging Price ({price_unit})",
+                          f"Monthly Average Discharge Price ({price_unit})",
+                          f"Monthly Price Threshold ({price_unit})",
+                          f"Monthly Profit After Discount ({currency_code})",
+                          f"Monthly Grid Usage Fee ({currency_code})",
+                          f"Monthly Total Arbitrage Profit ({currency_code})",
+                          f"Monthly Profit per kWh ({price_unit})"]
         df_monthly = pd.DataFrame(monthly_rows, columns=column_monthly)
 
-        #创建后续的sheet中的矩阵
+        # 创建后续的 sheet 中的矩阵
         yearly_monthly_daily_data ={}
         for day_data in result.values():
             year = day_data.get("year", "Unknown")
@@ -1137,11 +1263,26 @@ class BessOptimizer:
             key =(year, month, day)
 
             if key not in yearly_monthly_daily_data:
-                yearly_monthly_daily_data[key] = {"year":year,"month": month, "day": day, "cycle": 0, "q_charge": 0, "q_discharge": 0, "cost": 0, "income": 0, "profit": 0}
+                yearly_monthly_daily_data[key] = {
+                    "year": year,
+                    "month": month,
+                    "day": day,
+                    "cycle": 0,
+                    "q_charge": 0,
+                    "q_discharge": 0,
+                    "energy_cost": 0,
+                    "charging_market_fee": 0,
+                    "total_cost": 0,
+                    "income": 0,
+                    "profit": 0,
+                }
             yearly_monthly_daily_data[key]["cycle"] += day_data["daily_use_cycle"]
             yearly_monthly_daily_data[key]["q_charge"] += day_data["q_charge"]
             yearly_monthly_daily_data[key]["q_discharge"] += day_data["q_discharge"]
-            yearly_monthly_daily_data[key]["cost"] += day_data["cost"]
+            energy_cost, market_fee, total_cost = get_cost_components(day_data)
+            yearly_monthly_daily_data[key]["energy_cost"] += energy_cost
+            yearly_monthly_daily_data[key]["charging_market_fee"] += market_fee
+            yearly_monthly_daily_data[key]["total_cost"] += total_cost
             yearly_monthly_daily_data[key]["income"] += day_data["income"]
             yearly_monthly_daily_data[key]["profit"] += day_data["profit"]
             
@@ -1151,7 +1292,16 @@ class BessOptimizer:
             year_month_keys.add((key[0], key[1]))
         year_month_list = sorted(list(year_month_keys), key=lambda x: (x[0], x[1]))
 
-        metrics =[("cycle","月度循环次数"),("q_charge","月度充电量"),("q_discharge","月度放电量"),("cost","月度充电成本"),("income","月度放电收入"),("profit","月度利润")]
+        metrics = [
+            ("cycle", "月度循环次数"),
+            ("q_charge", "月度充电量"),
+            ("q_discharge", "月度放电量"),
+            ("energy_cost", "月度充电成本"),
+            ("charging_market_fee", "月度充电市场费用"),
+            ("total_cost", "月度含费用充电总成本"),
+            ("income", "月度放电收入"),
+            ("profit", "月度利润"),
+        ]
         monthly_dfs=[]
         for metrics_key, sheet_name in metrics:
             index = pd.MultiIndex.from_tuples(year_month_list, names=["Year", "Month"])
@@ -1183,7 +1333,9 @@ class BessOptimizer:
                     pd.to_datetime(day_data.get("date", None), errors="coerce"),
                     day_data.get("profit", 0),
                     day_data.get("income", 0),
-                    day_data.get("cost", 0),
+                    get_cost_components(day_data)[0],
+                    get_cost_components(day_data)[1],
+                    get_cost_components(day_data)[2],
                     day_data.get("q_charge", 0),
                     day_data.get("q_discharge", 0),
                     day_data.get("daily_use_cycle", 0),
@@ -1196,9 +1348,11 @@ class BessOptimizer:
             "Month",
             "Day",
             "Date",
-            "Profit (RMB)",
-            "Income (RMB)",
-            "Cost (RMB)",
+            f"Profit ({currency_code})",
+            f"Income ({currency_code})",
+            f"Energy Charge Cost ({currency_code})",
+            f"Charging Market Fee ({currency_code})",
+            f"Total Charging Cost ({currency_code})",
             "Charge Quantity (kWh)",
             "Discharge Quantity (kWh)",
             "Daily Use Cycle",
@@ -1257,23 +1411,25 @@ class BessOptimizer:
                 worksheet_total.set_column('I:I', 15, fmt_price)     # Sim Price Limit
                 worksheet_total.set_column('J:J', 15, fmt_price)     # Grid Usage Fee
                 worksheet_total.set_column('K:K', 12, fmt_int)       # LP_times
-                worksheet_total.set_column('L:N', 15, fmt_money)     # Profit, Income, Cost
-                worksheet_total.set_column('O:P', 18, fmt_qty)       # Quantities（千分位 + 2位小数）
-                worksheet_total.set_column('Q:Q', 15, fmt_cycle)     # Cycle
+                worksheet_total.set_column('L:P', 15, fmt_money)     # Profit, Income, energy/fee/total cost
+                worksheet_total.set_column('Q:R', 18, fmt_qty)       # Quantities（千分位 + 2位小数）
+                worksheet_total.set_column('S:S', 15, fmt_cycle)     # Cycle
                 # 兜底：未显式设置的列也居中（不强制数值格式）
-                worksheet_total.set_column('R:Z', 12, fmt_center)
+                worksheet_total.set_column('T:Z', 12, fmt_center)
                 
-                # 0:Year, 1:Month, 2:LP_times, 3:Cycle, 4:Q_chg, 5:Q_dis, 6:Cost, 7:Income, 8:Profit, 9:AvgChgPrice,
-                # 10:AvgDisPrice, 11:Threshold, 12:ProfitDisc, 13:GridFee, 14:Arbitrage, 15:ProfitKwh
+                # 0:Year, 1:Month, 2:LP_times, 3:Cycle, 4:Q_chg, 5:Q_dis,
+                # 6:EnergyCost, 7:MarketFee, 8:TotalCost, 9:Income, 10:Profit,
+                # 11:AvgChgPrice, 12:AvgDisPrice, 13:Threshold, 14:ProfitDisc,
+                # 15:GridFee, 16:Arbitrage, 17:ProfitKwh
                 worksheet_monthly.set_column('A:B', 10, fmt_int)     # Year, Month
                 worksheet_monthly.set_column('C:C', 10, fmt_int)     # LP_times
                 worksheet_monthly.set_column('D:D', 15, fmt_cycle)   # Cycle
                 worksheet_monthly.set_column('E:F', 18, fmt_qty)     # Quantities
-                worksheet_monthly.set_column('G:I', 15, fmt_money)   # Cost, Income, Profit
-                worksheet_monthly.set_column('J:L', 15, fmt_price)   # Prices
-                worksheet_monthly.set_column('M:O', 15, fmt_money)   # Profit After, Grid Fee, Arbitrage
-                worksheet_monthly.set_column('P:P', 15, fmt_price)   # Profit per kWh
-                worksheet_monthly.set_column('Q:Z', 12, fmt_center)
+                worksheet_monthly.set_column('G:K', 15, fmt_money)   # EnergyCost, Fee, TotalCost, Income, Profit
+                worksheet_monthly.set_column('L:N', 15, fmt_price)  # Prices
+                worksheet_monthly.set_column('O:Q', 15, fmt_money)  # Profit After, Grid Fee, Arbitrage
+                worksheet_monthly.set_column('R:R', 15, fmt_price)  # Profit per kWh
+                worksheet_monthly.set_column('S:Z', 12, fmt_center)
 
             
                 for df, s_name in monthly_dfs:
@@ -1291,14 +1447,14 @@ class BessOptimizer:
                 worksheet_detail = writer.sheets["Detail"]
                 worksheet_detail.set_column('A:C', 10, fmt_int)    # Year, Month, Day
                 worksheet_detail.set_column('D:D', 15, fmt_date)   # Date
-                worksheet_detail.set_column('E:G', 15, fmt_money)  # Profit, Income, Cost
-                worksheet_detail.set_column('H:I', 18, fmt_qty)    # Q_chg, Q_dis
-                worksheet_detail.set_column('J:J', 15, fmt_cycle)  # Cycle
-                worksheet_detail.set_column('K:K', 24, fmt_text)   # SOC Rate (string)
-                worksheet_detail.set_column('L:L', 30, fmt_text)   # SOC Energy (string)
+                worksheet_detail.set_column('E:I', 15, fmt_money)  # Profit, Income, energy/fee/total cost
+                worksheet_detail.set_column('J:K', 18, fmt_qty)    # Q_chg, Q_dis
+                worksheet_detail.set_column('L:L', 15, fmt_cycle)  # Cycle
+                worksheet_detail.set_column('M:M', 24, fmt_text)   # SOC Rate (string)
+                worksheet_detail.set_column('N:N', 30, fmt_text)   # SOC Energy (string)
                 worksheet_detail.freeze_panes(1, 0)
                 worksheet_detail.set_row(0, None, fmt_header)
-                worksheet_detail.set_column('M:Z', 12, fmt_center)
+                worksheet_detail.set_column('O:Z', 12, fmt_center)
 
                 df_metadata.to_excel(writer, sheet_name="Run_Metadata", startrow=0, index=False, header=True)
                 worksheet_metadata = writer.sheets["Run_Metadata"]
@@ -1310,7 +1466,7 @@ class BessOptimizer:
             
         
             print(f"\n结果已成功导出到: {full_path}")
-            print(f"年度总利润: {profit_year:.2f} RMB")
+            print(f"年度总利润: {profit_year:.2f} {currency_code}")
             print(f"年度总循环次数:{cycle_year:.2f} 次")
 
         except Exception as e:
@@ -1421,6 +1577,9 @@ class BessOptimizer:
                 "profit": opt_res["profit"],
                 "income": opt_res["income"],
                 "cost": opt_res["cost"],
+                "energy_cost": opt_res["energy_cost"],
+                "charging_market_fee": opt_res["charging_market_fee"],
+                "total_cost": opt_res["total_cost"],
                 "q_charge": opt_res["q_charge"],
                 "q_discharge": opt_res["q_discharge"],
                 "daily_use_cycle": opt_res["daily_use_cycle"],
