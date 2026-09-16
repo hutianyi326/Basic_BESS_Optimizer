@@ -569,3 +569,7 @@ T5 只基于固定两小时高低价格窗口计算机会基准，不建立 SOC 
 10. 增加 MILP 回归测试：独立充电价低于执行价、独立充电价高于执行价，以及独立充电价无效时回退执行价，三种情况下目标函数、非负收益约束和 `Detail` 必须一致。
 
 以上 10 项已于 2026-07-19 完成，Reviewer 独立复跑完整测试 31 项并关闭原三个 High 问题。
+
+## 节点电价分析独立工作区（2026-09-16）
+
+新增 `SRC/node_price_analysis/`、`TEST/node_price_analysis/`、`Docs/Node_Price_Analysis/`。采用一个主 Agent 加六个确定性模块，规范见 `Roles/NodePriceAnalyst.md`。目前仅目录和设计准备，无新增运行入口；标准化中间数据与结果写入 `OUTPUTS/node_price_analysis/<run_id>/`，DATA 只读。旧小时级模块不直接承担96点时序调度。

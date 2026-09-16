@@ -36,3 +36,6 @@ commit必须说明：
 1. 新增功能
 2. 修复问题
 3. 文档更新
+## 节点电价分析任务路由
+
+用户请求节点电价研究、多节点比较、日前披露归因或非 MILP 套利分析时，先读取 `Docs/Roles/NodePriceAnalyst.md`，并按 `Docs/Node_Price_Analysis/WORK_PLAN.md` 推进。当前仅建立工作区和规范，不能声称六个模块已实现。此入口不改变既有储能优化任务的执行方式。

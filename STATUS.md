@@ -1,6 +1,6 @@
 # 更新时间
 
-2026-08-26
+2026-09-16
 
 # 当前版本
 
@@ -13,6 +13,15 @@ V1.0：电能量套利优化基线；电价分析核心功能可运行。初始 
 - `Monthly Charge Cost`、`Monthly Average Charging Price` 和 `Monthly Price Threshold` 现在只使用实际购电成本，不再把市场费用加到实际充电电价中；Summary、月度矩阵和 Detail 均已同步增加拆分字段。
 - `Run_Metadata.schema_version` 更新为 `1.1`，新增成本字段语义说明；输入 `DATA` 保持只读。
 - 新增成本计算与 Excel 导出回归测试；核心测试 16 项全部通过。全量测试 51 项中 42 项通过、2 项跳过，另有 7 项因当前环境缺少 `chinesecalendar` 失败；该失败与本次成本修正无关。
+
+## 2026-09-04：蒙东数据二次验证（100MW/200MWh）
+
+- 使用 `DATA/Test_Data/蒙东数据输入.xlsx` 的 `Input` 工作表执行两组 MILP；输入共 8,760 条有效小时记录，覆盖 2025-08-01 至 2026-07-31 的 365 个完整日。
+- 参数为 100 MW/200 MWh，即 `p_max=100000 kW`、`battery_hour=2`；DOD 95%、充电/放电效率 92%/92%、价差阈值 `charging_cost=0.15 RMB/kWh`；初始可用 SOC 为 0，`run_global_annual` 末端 SOC 不约束并启用逐日非负收益约束。
+- `Input` 的独立充电价格列为空，模型按执行电价作为充电价；执行电价为 G 列，价格单位为 RMB/kWh。
+- `run_annual` 年度原始 Profit 为 6,039,411.97 RMB，总充电量 15,586,200.38 kWh，总放电量 13,192,160.00 kWh，总等效循环次数 75.47；结果保存于 `OUTPUTS/20260904_蒙东_100MW_200MWh_threshold0.15/run_annual/20260904_090408_100MW_200MWh_Input.xlsx`。
+- `run_global_annual` 求解状态为 `Optimal`，年度原始 Profit 为 6,968,839.42 RMB，总充电量 15,578,344.99 kWh，总放电量 13,185,511.20 kWh，总等效循环次数 75.43；结果保存于 `OUTPUTS/20260904_蒙东_100MW_200MWh_threshold0.15/run_global_annual/20260904_090433_100MW_200MWh_Input.xlsx`。
+- 两个结果的 `Run_Metadata`、`Detail` 与 Summary 汇总一致，输入文件保持只读；优化器核心测试 16 项全部通过。
 
 # 已经完成功能
 
@@ -131,3 +140,19 @@ V1.0：电能量套利优化基线；电价分析核心功能可运行。初始 
 - 全局原始模型 Profit 为 45,291,423.97 RMB，总充电量为 129,994,013.02 kWh，总放电量为 110,026,932.65 kWh，总等效循环次数为 209.81。
 - 结果工作簿为 `OUTPUTS/20260828_吉林玉隆_150MW_600MWh_threshold0.15_run_global/20260902_183959_150MW_600MWh_长春聚合后二次限价后电价.xlsx`，`Run_Metadata`、243 条 `Detail` 日结果及汇总一致性已核验，公式错误扫描通过。
 - `TEST/test_optimizer_core.py` 核心回归测试 14 项全部通过；输入文件保持只读。
+
+## 2026-09-16：节点电价分析 Agent 工作区准备
+
+- 已从当前 main 创建并切换到用户指定分支 `节点电价分析`，保留开始前 STATUS/DECISION_LOG 的未提交记录与其他未跟踪数据。
+- 已读取对话“构建电价分析Agent”完整正文，按最终三阶段计划建立 `Docs/Node_Price_Analysis`、`SRC/node_price_analysis`、`TEST/node_price_analysis`，并预留 `OUTPUTS/node_price_analysis`。
+- 已配置 `Docs/Roles/NodePriceAnalyst.md`、根 AGENTS 任务路由和源码目录 AGENTS；补齐数据契约、报告模板、方法公式与验收计划，同步 README、Requirements、Design、Methodology。
+- NPA-00 完成；NPA-01～08 尚未实现。本轮未重算对话中的样例、未读取末尾生成附件、未训练模型，也未新增运行入口。DATA 保持只读。
+- 验证：既有 optimizer_core 16 项测试全部通过；仅见已有 PuLP 弃用提示。本轮只改目录与文档，未增加不必要的算法测试。
+- 下一步：按 NPA-01 实现八类 Excel 适配与质量检查，先确认单位、时间标签和字段含义，再开展统计及非 MILP 时序套利。
+
+## 2026-09-16：主分支整合与发布准备
+
+- 用户已授权将节点电价分析分支合并到 main 并推送 origin。
+- 重整根 README，统一已实现/待开发能力、环境要求、目录、文件准备、Agent 使用与字段变更处理；同步需求追踪入口。
+- 保留历史蒙东验证记录；原始 DATA、OUTPUTS 与本地求解器运行目录不纳入本次提交。
+- 核心回归16项已通过；本轮没有修改业务代码，不重复运行同一测试。推送结果以 Git 远程核验为准。
