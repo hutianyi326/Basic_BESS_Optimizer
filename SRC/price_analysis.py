@@ -277,8 +277,8 @@ def _validate_t5_optimizer_metadata(metadata: Dict[str, object]) -> tuple[bool, 
 
     if str(metadata["price_mode"]).strip() not in {"single_price", "separate_charging_price"}:
         return False, "price_mode 必须为 single_price 或 separate_charging_price。"
-    if str(metadata["detail_profit_semantics"]).strip() != "raw_objective_profit":
-        return False, "Detail 收益语义不是 raw_objective_profit。"
+    if str(metadata["detail_profit_semantics"]).strip() not in {"raw_objective_profit", "settlement_profit"}:
+        return False, "Detail 收益语义无法识别。"
     required_flags = {
         "detail_profit_includes_charging_cost": True,
         "detail_profit_includes_grid_usage_fee": False,
@@ -287,6 +287,12 @@ def _validate_t5_optimizer_metadata(metadata: Dict[str, object]) -> tuple[bool, 
     for key, expected in required_flags.items():
         if _metadata_bool(metadata.get(key)) is not expected:
             return False, f"{key} 与简单现货套利收益口径不一致。"
+    if str(metadata["detail_profit_semantics"]).strip() == "settlement_profit":
+        if _metadata_bool(metadata.get("detail_profit_includes_price_spread_threshold")) is not False:
+            return False, "结算收益必须明确不含优化阈值。"
+        threshold = _finite_metadata_number(metadata, "price_spread_threshold")
+        if threshold is None or threshold < 0:
+            return False, "price_spread_threshold 必须为有限非负数。"
     return True, "T5 关键元数据完整且内部自洽。"
 
 
@@ -1249,7 +1255,6 @@ def _expected_optimizer_metadata(
         "input_sheet": dataset.source_sheet,
         "price_column": "G",
         "price_unit": dataset.price_unit,
-        "detail_profit_semantics": "raw_objective_profit",
         "detail_profit_includes_charging_cost": True,
         "detail_profit_includes_grid_usage_fee": False,
         "detail_profit_includes_discount": False,

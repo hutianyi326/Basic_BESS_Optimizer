@@ -18,7 +18,8 @@ def build_config(input_path: Path, sheet_name: str, output_dir: Path, args: argp
             "dod": args.dod,
             "eff_charge": args.eff_charge,
             "eff_discharge": args.eff_discharge,
-            "charging_cost": args.price_lim,
+            "price_spread_threshold": args.price_lim,
+            "charging_cost": getattr(args, "charging_cost", 0.0),
             "max_cross_day_soc_ratio": args.max_cross_day_soc_ratio,
         },
         "file": {
@@ -74,9 +75,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dod", type=float, default=0.95)
     parser.add_argument("--eff-charge", type=float, default=0.92)
     parser.add_argument("--eff-discharge", type=float, default=0.92)
-    parser.add_argument("--price-lim", type=float, default=0.1)
+    parser.add_argument("--charging-cost", type=float, default=0.0, help="实际充电附加成本，每kWh；计入收益扣减")
+    parser.add_argument("--price-lim", type=float, default=0.15)
     parser.add_argument("--max-cross-day-soc-ratio", type=float, default=0.8)
-    parser.add_argument("--grid-usage-fee", type=float, default=0.0244)
+    parser.add_argument("--grid-usage-fee", type=float, default=0.0)
     parser.add_argument("--profit-discount", type=float, default=1.0)
     return parser
 

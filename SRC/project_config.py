@@ -39,14 +39,15 @@ def build_bess_config(
             "dod": 0.95,
             "eff_charge": 0.92,
             "eff_discharge": 0.92,
-            "charging_cost": 0.15,
+            "price_spread_threshold": 0.15,
+            "charging_cost": 0.0,
         },
         "time_range": {
             "starting_date": os.environ.get("BESS_START_DATE"),
             "end_date": os.environ.get("BESS_END_DATE"),
         },
         "price": {
-            "grid_usage_fee_rate": 0.0244,
+            "grid_usage_fee_rate": 0.0,
             "profit_discount_rate": 1.0,
         },
         "file": {

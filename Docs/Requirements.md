@@ -71,7 +71,8 @@
 | `dod` | 放电深度 | 0～1 |
 | `eff_charge` | 充电效率 | 0～1 |
 | `eff_discharge` | 放电效率 | 0～1 |
-| `charging_cost` | 单位充电附加成本或最低价差要求 | RMB/kWh，非负 |
+| `price_spread_threshold` | 仅用于优化的每kWh充电量价差惩罚，不扣结算收益 | RMB/kWh，非负，默认0.15 |
+| `charging_cost` | 实际单位充电附加成本，扣结算收益 | RMB/kWh，非负，默认0 |
 | `max_cross_day_soc_ratio` | 跨日策略允许保留的最大可用 SOC 比例 | 0～1，默认 0.8 |
 
 系统还应支持起止日期、输入文件、输入工作表、输出目录、电网使用费率和收益折扣率配置。
@@ -467,3 +468,17 @@ detail_profit_includes_discount
 ## 节点电价分析扩展（NPA，2026-09-16）
 
 新增需求使用 NPA-00～08 编号，详见 `Node_Price_Analysis/WORK_PLAN.md`。本次完成目录及 Agent 规范；八类适配、原生粒度统计、非 MILP 时序套利、驱动证据与预测分阶段实施。该范围不覆盖或替代既有 REQ-PA 冻结基线。
+
+
+## 2026-10-21：优化阈值与实际结算成本分离
+
+- `system.price_spread_threshold`：默认0.15元/kWh，仅用于优化目标及日内非负目标收益约束，按充电量计惩罚。它不是逐笔买卖报价差的硬约束；效率仍影响实际交易门槛。
+- `system.charging_cost`：默认0，专指实际每kWh充电附加成本。目标函数同时包含实际成本和阈值惩罚；结算输出只扣实际成本。
+- `price.grid_usage_fee_rate` 及未显式传参的 `export_result` 电网费均默认0；`profit_discount` 默认1。
+- 结算收益 `profit = income - energy_cost - charging_market_fee`；`charging_market_fee = charging_cost × q_charge`。
+- `optimization_penalty = price_spread_threshold × q_charge`；`objective_profit = profit - optimization_penalty`。跨日启发式另有期末库存预期价值，objective_profit不含该估值项；全局模型的daily_profit_check仍检查扣阈值的优化口径。
+- 日/月/全周期Profit统一为结算收益；Detail新增Optimization Penalty和Objective Profit，Run_Metadata升级1.2并记录分离语义，Simulation Price Limit显示优化阈值。
+- 旧配置迁移：原先以 `charging_cost=0.15` 表达阈值的配置，必须改为 `price_spread_threshold=0.15, charging_cost=0.0`；不会自动把实际成本猜测成阈值。历史输出保持原样，重新运行才使用新口径。
+- 海南/匈牙利脚本 `--price-lim` 映射至优化阈值；新增 `--charging-cost` 指定实际成本。项目默认不扣电网费，显式非零费用仍支持。
+- 电价分析兼容旧raw_objective_profit及新settlement_profit元数据；新元数据必须明确阈值不进入结算收益，分析实际费用读取charging_cost。
+- 本次为用户指定建模口径变更，不新增官方市场规则，不代表海南现行收费标准；历史已知价格优化属于事后测算。

@@ -19,14 +19,15 @@ def calculate_profit_metrics(
     power_discharge,
     charging_cost,
     charge_price=None,
+    price_spread_threshold=0.0,
 ):
-    """按优化目标函数口径计算充电成本、放电收入和利润。
+    """分别计算实际结算成本、结算收益及不作费用扣减的优化惩罚。
 
     将电能购电成本与充电市场费用分别核算：
     ``EnergyCost = Σ[charge_price_t × power_charge_t]``；
     ``MarketFee = Σ[charging_cost_t × power_charge_t]``；
     ``TotalCost = EnergyCost + MarketFee``。其中 ``cost`` 保留为含市场费用的
-    总成本，以保持 MILP 目标函数和利润约束的既有口径；导出层使用拆分后的
+    实际总成本；优化惩罚单独保存在 optimization_penalty；导出层使用拆分后的
     字段计算实际平均购电电价。
     """
 
@@ -41,14 +42,17 @@ def calculate_profit_metrics(
     charging_market_fee = float(np.nansum(charging_cost_array * charge_array))
     total_cost = energy_cost + charging_market_fee
     income = float(np.nansum(price_array * discharge_array))
+    optimization_penalty = float(price_spread_threshold) * float(np.sum(charge_array))
     return {
-        # cost 是 MILP 目标函数使用的含市场费用总成本，兼容既有调用方。
+        # cost 是实际购电与实际附加费用之和，不含优化阈值。
         "cost": total_cost,
         "energy_cost": energy_cost,
         "charging_market_fee": charging_market_fee,
         "total_cost": total_cost,
         "income": income,
         "profit": income - total_cost,
+        "optimization_penalty": optimization_penalty,
+        "objective_profit": income - total_cost - optimization_penalty,
     }
 
 
@@ -100,7 +104,8 @@ class BessOptimizer:
             "dod":0.95,
             "eff_charge":0.92,
             "eff_discharge":0.92,
-            "charging_cost": 0.15,
+            "price_spread_threshold": 0.15,
+            "charging_cost": 0.0,
             # 跨天优化相关：限制跨天保留 SOC 的比例（占最大可用 SOC 电量）
             "max_cross_day_soc_ratio": 0.8,
         }
@@ -116,7 +121,10 @@ class BessOptimizer:
         self.dod = default_config["dod"]
         self.eff_charge = default_config["eff_charge"]
         self.eff_discharge = default_config["eff_discharge"]
-        self.charging_cost = default_config["charging_cost"]
+        self.charging_cost = float(default_config["charging_cost"])
+        self.price_spread_threshold = float(default_config["price_spread_threshold"])
+        if not np.isfinite([self.charging_cost, self.price_spread_threshold]).all() or min(self.charging_cost, self.price_spread_threshold) < 0:
+            raise ValueError("charging_cost 和 price_spread_threshold 必须为有限非负数")
         # 允许相同 MILP 模型使用非人民币价格序列，并在结果表中保持单位一致。
         self.currency_code = default_config.get("currency_code", "RMB")
         self.price_unit = default_config.get("price_unit", f"{self.currency_code}/kWh")
@@ -305,7 +313,7 @@ class BessOptimizer:
         soc = [pl.LpVariable(f"soc_{i}", lowBound=0, upBound=self.p_max * self.battery_hour * self.dod) for i in range(24)]
 
         # 3. 目标函数：最小化总成本（充电成本 - 放电收益）
-        charging_cost_arr = np.ones(24) * self.charging_cost
+        charging_cost_arr = np.ones(24) * (self.charging_cost + self.price_spread_threshold)
         temp_charge_price, used_independent_charge_price = resolve_effective_charge_price(
             price,
             charge_price_seq,
@@ -361,6 +369,7 @@ class BessOptimizer:
             power_discharge_result,
             self.charging_cost,
             temp_charge_price,
+            price_spread_threshold=self.price_spread_threshold,
         )
         cost = metrics["cost"]
         energy_cost = metrics["energy_cost"]
@@ -379,6 +388,8 @@ class BessOptimizer:
 
         
         return {
+            "optimization_penalty": metrics["optimization_penalty"],
+            "objective_profit": metrics["objective_profit"],
             "profit": profit,
             "income": income,
             "cost": cost,
@@ -416,7 +427,7 @@ class BessOptimizer:
         discharge_flag = [pl.LpVariable(f"discharge_flag_{i}", cat="Binary") for i in range(24)]
         soc = [pl.LpVariable(f"soc_{i}", lowBound=0, upBound=self.max_soc) for i in range(24)]
 
-        charging_cost_arr = np.ones(24) * self.charging_cost
+        charging_cost_arr = np.ones(24) * (self.charging_cost + self.price_spread_threshold)
         temp_charge_price, used_independent_charge_price = resolve_effective_charge_price(
             price,
             charge_price_seq,
@@ -488,6 +499,7 @@ class BessOptimizer:
             power_discharge_result,
             self.charging_cost,
             temp_charge_price,
+            price_spread_threshold=self.price_spread_threshold,
         )
         cost = metrics["cost"]
         energy_cost = metrics["energy_cost"]
@@ -502,6 +514,8 @@ class BessOptimizer:
 
         return {
             # 与 optimize_day 保持一致的字段
+            "optimization_penalty": metrics["optimization_penalty"],
+            "objective_profit": metrics["objective_profit"],
             "profit": profit,
             "income": income,
             "cost": cost,
@@ -558,7 +572,7 @@ class BessOptimizer:
             charge_price_seq,
         )
 
-        charging_cost_arr = np.ones(T) * self.charging_cost
+        charging_cost_arr = np.ones(T) * (self.charging_cost + self.price_spread_threshold)
 
         prob = pl.LpProblem("BESS_Optimization_Global", pl.LpMinimize)
         max_soc = self.p_max * self.battery_hour * self.dod
@@ -626,6 +640,7 @@ class BessOptimizer:
             power_discharge_result,
             self.charging_cost,
             temp_charge_price,
+            price_spread_threshold=self.price_spread_threshold,
         )
         cost = metrics["cost"]
         energy_cost = metrics["energy_cost"]
@@ -651,6 +666,8 @@ class BessOptimizer:
         horizon_avg_daily_use_cycle = (q_discharge / N_days / denom) if N_days and denom else 0.0
 
         return {
+            "optimization_penalty": metrics["optimization_penalty"],
+            "objective_profit": metrics["objective_profit"],
             "profit": profit,
             "income": income,
             "cost": cost,
@@ -766,6 +783,8 @@ class BessOptimizer:
                 "year": year_str,
                 "month": month_val,
                 "day": day_val,
+                "optimization_penalty": opt_res["optimization_penalty"],
+                "objective_profit": opt_res["objective_profit"],
                 "profit": opt_res["profit"],
                 "income": opt_res["income"],
                 "cost": opt_res["cost"],
@@ -949,6 +968,7 @@ class BessOptimizer:
                 pdis,
                 self.charging_cost,
                 charge_price_d,
+                price_spread_threshold=self.price_spread_threshold,
             )
             cost_d = metrics["cost"]
             energy_cost_d = metrics["energy_cost"]
@@ -967,6 +987,8 @@ class BessOptimizer:
                 "year": year_str,
                 "month": month_val,
                 "day": day_val,
+                "optimization_penalty": metrics["optimization_penalty"],
+                "objective_profit": metrics["objective_profit"],
                 "profit": profit_d,
                 "income": income_d,
                 "cost": cost_d,
@@ -981,7 +1003,7 @@ class BessOptimizer:
             }
 
         profit_year = gres["profit"]
-        print(f"全局目标对应年度总利润（全序列加总）: {profit_year:.2f} {self.currency_code}")
+        print(f"全局调度结算收益（不扣优化阈值，全序列加总）: {profit_year:.2f} {self.currency_code}")
         if enforce_daily_profit and len(gres.get("daily_profit_check", [])):
             mn, mx = float(np.min(gres["daily_profit_check"])), float(np.max(gres["daily_profit_check"]))
             print(f"各日充放电差收益（日内约束校核）范围: [{mn:.2f}, {mx:.2f}] RMB")
@@ -993,7 +1015,7 @@ class BessOptimizer:
         result,
         file_path,
         grid_usage_fee=None,
-        profit_discount=0.9,
+        profit_discount=1.0,
         input_sheet_name=None,
         optimization_strategy="unknown",
         run_metadata=None,
@@ -1002,9 +1024,9 @@ class BessOptimizer:
     ):
         """导出优化结果，并写入支持自动可比性检查的运行元数据。"""
 
-        # 若未传入网损/使用费，默认用 charging_cost
+        # 电网使用费独立于优化阈值和实际充电附加成本，默认不扣除。
         if grid_usage_fee is None:
-            grid_usage_fee = self.charging_cost
+            grid_usage_fee = 0.0
         
         timestamp = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
 
@@ -1109,7 +1131,7 @@ class BessOptimizer:
         currency_code = currency_code or self.currency_code
         price_unit = price_unit or self.price_unit
         metadata_values = {
-            "schema_version": "1.1",
+            "schema_version": "1.2",
             "metadata_type": "BESS_OPTIMIZER_RUN",
             "input_file": getattr(self, "last_input_file_path", config_file.get("input_file", "")),
             "input_sheet": sheet_src,
@@ -1128,13 +1150,18 @@ class BessOptimizer:
             "eff_charge": self.eff_charge,
             "eff_discharge": self.eff_discharge,
             "charging_cost": self.charging_cost,
-            "charging_cost_semantics": "objective_additive_cost",
+            "charging_cost_semantics": "actual_charging_cost",
+            "price_spread_threshold": self.price_spread_threshold,
+            "price_spread_threshold_semantics": "optimization_only_per_kwh_of_charge",
+            "optimization_penalty_total": sum(float(d.get("optimization_penalty", self.price_spread_threshold * d["q_charge"])) for d in result.values()),
+            "objective_profit_total": profit_year - sum(float(d.get("optimization_penalty", self.price_spread_threshold * d["q_charge"])) for d in result.values()),
             "charge_energy_cost_semantics": "raw_purchase_price_only",
             "charging_market_fee_semantics": "charging_cost_per_kwh_of_charge",
             "grid_usage_fee_per_kwh": grid_usage_fee,
             "profit_discount": profit_discount,
-            "detail_profit_semantics": "raw_objective_profit",
+            "detail_profit_semantics": "settlement_profit",
             "detail_profit_includes_charging_cost": True,
+            "detail_profit_includes_price_spread_threshold": False,
             "detail_profit_includes_grid_usage_fee": False,
             "detail_profit_includes_discount": False,
         }
@@ -1174,7 +1201,7 @@ class BessOptimizer:
                         start_date,
                         end_date,
                         "True" if has_charge_price else "False",
-                        self.charging_cost,
+                        self.price_spread_threshold,
                         grid_usage_fee,
                         lp_times_year,
                         profit_year,
@@ -1341,6 +1368,8 @@ class BessOptimizer:
                     day_data.get("daily_use_cycle", 0),
                     format_soc_rate(day_data.get("soc_rate", 0)),
                     format_soc_energy(day_data.get("soc_energy", 0)),
+                    day_data.get("optimization_penalty", self.price_spread_threshold * day_data.get("q_charge", 0)),
+                    day_data.get("profit", 0) - day_data.get("optimization_penalty", self.price_spread_threshold * day_data.get("q_charge", 0)),
                 ]
             )
         detail_columns = [
@@ -1358,6 +1387,8 @@ class BessOptimizer:
             "Daily Use Cycle",
             "SOC Rate",
             "SOC Energy (kWh)",
+            f"Optimization Penalty ({currency_code})",
+            f"Objective Profit ({currency_code})",
         ]
         df_detail = pd.DataFrame(detail_rows, columns=detail_columns)
         
@@ -1574,6 +1605,8 @@ class BessOptimizer:
                 "year": year_str,
                 "month": month_val,
                 "day": day_val,
+                "optimization_penalty": opt_res["optimization_penalty"],
+                "objective_profit": opt_res["objective_profit"],
                 "profit": opt_res["profit"],
                 "income": opt_res["income"],
                 "cost": opt_res["cost"],

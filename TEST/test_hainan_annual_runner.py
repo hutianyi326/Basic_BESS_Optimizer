@@ -36,7 +36,7 @@ class HainanAnnualRunnerTests(unittest.TestCase):
         config = build_config(Path("input.xlsx"), "Input-海南平和站220kV", Path("output"), self._args())
         self.assertEqual(config["system"]["p_max"], 50000.0)
         self.assertEqual(config["system"]["battery_hour"], 4.0)
-        self.assertEqual(config["system"]["charging_cost"], 0.1)
+        self.assertEqual(config["system"]["price_spread_threshold"], 0.1)
 
     @patch("run_hainan_annual.BessOptimizer")
     def test_run_annual_model_calls_run_annual_only(self, optimizer_class):

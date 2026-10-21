@@ -2,7 +2,7 @@
 
 ## 1. 方法概述
 
-当前模型使用 PuLP 建立混合整数线性规划，并由 CBC 求解器求解。时间粒度固定为 1 小时。模型通过低价充电、高价放电，在满足功率、容量、效率和互斥约束的条件下最小化净购电成本，等价于最大化模型口径下的电能量套利收益。
+当前模型使用 PuLP 建立混合整数线性规划，并由 CBC 求解器求解。时间粒度固定为 1 小时。模型通过低价充电、高价放电，在满足功率、容量、效率和互斥约束的条件下最小化净购电成本，等价于最大化结算收益减优化阈值惩罚；结算收益单独计算。
 
 代码提供三种运行方法：
 
@@ -23,7 +23,8 @@
 | \(E_t\) | 高于最低 SOC 的可用电量 | kWh |
 | \(\lambda_t^d\) | 放电/执行电价 | RMB/kWh |
 | \(\lambda_t^c\) | 可选独立充电电价；缺省时等于 \(\lambda_t^d\) | RMB/kWh |
-| \(c\) | 充电附加成本 `charging_cost` | RMB/kWh |
+| \(c\) | 实际充电附加成本 `charging_cost`，默认0 | RMB/kWh |
+| \(\theta\) | 优化阈值 `price_spread_threshold`，默认0.15，不作实际成本 | RMB/kWh |
 | \(P^{max}\) | 最大充放电功率 | kW |
 | \(H\) | 额定储能时长 | h |
 | \(DOD\) | 放电深度 | - |
@@ -47,7 +48,7 @@ E^{max}=P^{max}H\times DOD
 当前模型最小化：
 
 \[
-\min \sum_t \left[P_t^c(\lambda_t^c+c)-P_t^d\lambda_t^d\right]
+\min \sum_t \left[P_t^c(\lambda_t^c+c+\theta)-P_t^d\lambda_t^d\right]
 \]
 
 其中，若没有有效的独立充电价格列，则 \(\lambda_t^c=\lambda_t^d\)。
@@ -99,7 +100,7 @@ u_t^c+u_t^d\le 1
 单日模型以及启用 `enforce_daily_profit` 的全局模型要求：
 
 \[
-\sum_{t\in d}\left[P_t^d\lambda_t^d-P_t^c(\lambda_t^c+c)\right]\ge 0
+\sum_{t\in d}\left[P_t^d\lambda_t^d-P_t^c(\lambda_t^c+c+\theta)\right]\ge 0
 \]
 
 `optimize_day` 必须为目标函数、单日非负收益约束和 `Detail` 收益统计使用同一充电价格回退逻辑：独立充电价格有效时使用独立充电价格，否则使用执行/放电电价。当前代码中的差异由 Developer 按此规则修复。
@@ -212,7 +213,7 @@ Income=\sum_t \lambda_t^d P_t^d
 GrossProfit=Income-TotalCost
 \]
 
-其中 \(\lambda_t^c\) 为可选独立充电价格；未提供时使用执行/放电电价，\(c\) 为 `charging_cost`。MILP 目标和 `Detail` 利润使用 `TotalCost`；导出中的实际平均充电电价使用 `EnergyCost/Q^c`，市场费用单独列示，不再混入实际电价。电网使用费和收益折扣仍不进入原始模型利润。
+其中 \(\lambda_t^c\) 为可选独立充电价格；未提供时使用执行/放电电价，\(c\) 为 `charging_cost`。MILP 目标另加 `OptimizationPenalty=θ×Qᶜ`；`Detail` 利润仅扣实际 `TotalCost`；导出中的实际平均充电电价使用 `EnergyCost/Q^c`，市场费用单独列示，不再混入实际电价。电网使用费和收益折扣仍不进入原始模型利润。
 
 充放电量为：
 
@@ -536,3 +537,17 @@ T6 要求优化结果同时携带运行元数据。捕获率计算前应确认�
 ## 节点电价分析方法扩展（2026-09-16）
 
 新模块的时间步长、单位、SOC 方程、现金流和证据边界见 `Node_Price_Analysis/WORK_PLAN.md`；字段门槛见 `Node_Price_Analysis/DATA_CONTRACT.md`。该设计待实现，不改变既有 T5 的计算结果。新时序搜索必须校验充放电顺序、功率和初末 SOC，旧排序窗口不能冒充时序可行收益。
+
+
+## 2026-10-21：优化阈值与实际结算成本分离
+
+- `system.price_spread_threshold`：默认0.15元/kWh，仅用于优化目标及日内非负目标收益约束，按充电量计惩罚。它不是逐笔买卖报价差的硬约束；效率仍影响实际交易门槛。
+- `system.charging_cost`：默认0，专指实际每kWh充电附加成本。目标函数同时包含实际成本和阈值惩罚；结算输出只扣实际成本。
+- `price.grid_usage_fee_rate` 及未显式传参的 `export_result` 电网费均默认0；`profit_discount` 默认1。
+- 结算收益 `profit = income - energy_cost - charging_market_fee`；`charging_market_fee = charging_cost × q_charge`。
+- `optimization_penalty = price_spread_threshold × q_charge`；`objective_profit = profit - optimization_penalty`。跨日启发式另有期末库存预期价值，objective_profit不含该估值项；全局模型的daily_profit_check仍检查扣阈值的优化口径。
+- 日/月/全周期Profit统一为结算收益；Detail新增Optimization Penalty和Objective Profit，Run_Metadata升级1.2并记录分离语义，Simulation Price Limit显示优化阈值。
+- 旧配置迁移：原先以 `charging_cost=0.15` 表达阈值的配置，必须改为 `price_spread_threshold=0.15, charging_cost=0.0`；不会自动把实际成本猜测成阈值。历史输出保持原样，重新运行才使用新口径。
+- 海南/匈牙利脚本 `--price-lim` 映射至优化阈值；新增 `--charging-cost` 指定实际成本。项目默认不扣电网费，显式非零费用仍支持。
+- 电价分析兼容旧raw_objective_profit及新settlement_profit元数据；新元数据必须明确阈值不进入结算收益，分析实际费用读取charging_cost。
+- 本次为用户指定建模口径变更，不新增官方市场规则，不代表海南现行收费标准；历史已知价格优化属于事后测算。

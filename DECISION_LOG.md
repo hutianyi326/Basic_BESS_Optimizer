@@ -318,3 +318,13 @@ V1.0 已具备单日独立、跨日启发式和全局优化代码，以及 Excel
 - 用户授权提交当前节点电价分析工作并合并 main、推送 GitHub。此前“未提交”的记录描述准备阶段，本次授权进入发布阶段。
 - 发布范围为 Agent 工作区与项目说明，包含保留的历史状态记录；不包含原始数据、结果文件或本地运行环境。
 - 重整 README 并同步 Traceability_Matrix，明确 NPA-00 已完成、算法尚待开发；文档检查通过后提交，优先采用快进合并，禁止强制覆盖远程历史。
+
+## 2026-10-21 阈值与实际成本分离（用户指定口径）
+
+修改核心三策略及年度汇总：新增price_spread_threshold默认0.15，仅进入优化；charging_cost默认0，仅表示实际费用；profit为结算收益，另存optimization_penalty、objective_profit。电网费默认0，导出折扣默认1。海南/匈牙利入口、元数据及电价分析兼容同步更新；Detail新增优化惩罚及目标口径收益列。PuLP依赖限定>=2.7,<4，运行验证使用3.3.0/CBC，避免新API不兼容。
+
+配置迁移：旧charging_cost作为阈值使用时，改填price_spread_threshold，charging_cost显式设0；不自动猜测旧参数意图。README、Requirements、Design、Methodology同步说明。用户此前未提交的文件修改均保留，DATA与历史结果不覆盖。
+
+验证：unittest discover -s TEST 共55项，53通过，2项Node报表环境测试因未配置Node/模块路径跳过；新增4项回归覆盖阈值改变调度、三种策略实际费用、真实Excel导出和元数据、非法参数。git diff --check通过。完整三亚五节点×两种容量×203天（2030次）新模型复跑均Optimal，结算收益与此前修订口径汇总最大差异<1e-8元。
+
+证据位于相邻Counry_Investigation/project/sanya_milp_20261021/model_change_tests.log及new_model_regression.json。本次依据本地代码与用户指定假设，无新增官方市场来源或市场规则；仍为事后历史价格测算。本记录随模型、测试及说明一并提交Git。

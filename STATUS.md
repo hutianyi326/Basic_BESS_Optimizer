@@ -156,3 +156,13 @@ V1.0：电能量套利优化基线；电价分析核心功能可运行。初始 
 - 重整根 README，统一已实现/待开发能力、环境要求、目录、文件准备、Agent 使用与字段变更处理；同步需求追踪入口。
 - 保留历史蒙东验证记录；原始 DATA、OUTPUTS 与本地求解器运行目录不纳入本次提交。
 - 核心回归16项已通过；本轮没有修改业务代码，不重复运行同一测试。推送结果以 Git 远程核验为准。
+
+## 2026-10-21 阈值与实际成本分离（用户指定口径）
+
+修改核心三策略及年度汇总：新增price_spread_threshold默认0.15，仅进入优化；charging_cost默认0，仅表示实际费用；profit为结算收益，另存optimization_penalty、objective_profit。电网费默认0，导出折扣默认1。海南/匈牙利入口、元数据及电价分析兼容同步更新；Detail新增优化惩罚及目标口径收益列。PuLP依赖限定>=2.7,<4，运行验证使用3.3.0/CBC，避免新API不兼容。
+
+配置迁移：旧charging_cost作为阈值使用时，改填price_spread_threshold，charging_cost显式设0；不自动猜测旧参数意图。README、Requirements、Design、Methodology同步说明。用户此前未提交的文件修改均保留，DATA与历史结果不覆盖。
+
+验证：unittest discover -s TEST 共55项，53通过，2项Node报表环境测试因未配置Node/模块路径跳过；新增4项回归覆盖阈值改变调度、三种策略实际费用、真实Excel导出和元数据、非法参数。git diff --check通过。完整三亚五节点×两种容量×203天（2030次）新模型复跑均Optimal，结算收益与此前修订口径汇总最大差异<1e-8元。
+
+证据位于相邻Counry_Investigation/project/sanya_milp_20261021/model_change_tests.log及new_model_regression.json。本次依据本地代码与用户指定假设，无新增官方市场来源或市场规则；仍为事后历史价格测算。本记录随模型、测试及说明一并提交Git。

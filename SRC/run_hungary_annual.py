@@ -20,7 +20,8 @@ def build_config(input_path: Path, output_dir: Path, args: argparse.Namespace) -
             "dod": args.dod,
             "eff_charge": args.eff_charge,
             "eff_discharge": args.eff_discharge,
-            "charging_cost": args.price_lim,
+            "price_spread_threshold": args.price_lim,
+            "charging_cost": getattr(args, "charging_cost", 0.0),
             "max_cross_day_soc_ratio": args.max_cross_day_soc_ratio,
             "currency_code": "EUR",
             "price_unit": "EUR/kWh",
@@ -56,7 +57,7 @@ def run_annual_model(config: dict, start_date: str | None, end_date: str | None)
             "currency_code": "EUR",
             "price_unit": "EUR/kWh",
             "source_price_unit": "EUR/kWh",
-            "price_limit": config["system"]["charging_cost"],
+            "price_limit": config["system"]["price_spread_threshold"],
             "nominal_power_mw": optimizer.p_max / 1000.0,
             "nominal_capacity_mwh": optimizer.p_max * optimizer.battery_hour / 1000.0,
         },
@@ -88,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dod", type=float, default=0.95)
     parser.add_argument("--eff-charge", type=float, default=0.92)
     parser.add_argument("--eff-discharge", type=float, default=0.92)
+    parser.add_argument("--charging-cost", type=float, default=0.0, help="实际充电附加成本，每kWh；计入收益扣减")
     parser.add_argument("--price-lim", type=float, default=0.01)
     parser.add_argument("--max-cross-day-soc-ratio", type=float, default=0.8)
     parser.add_argument("--grid-usage-fee", type=float, default=0.0)
